@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -168,7 +169,43 @@ func validateMediaPath(mediaPath string) (string, error) {
 		return "", fmt.Errorf("path traversal detected")
 	}
 
-	return absPath, nil
+	// Repeat the check after resolving symlinks, so a link placed inside the
+	// media directory can't point at files outside it.
+	realBaseDir, err := filepath.EvalSymlinks(absBaseDir)
+	if err != nil {
+		return "", err
+	}
+	realPath, err := filepath.EvalSymlinks(absPath)
+	if err != nil {
+		return "", err
+	}
+	if !strings.HasPrefix(realPath, realBaseDir+string(os.PathSeparator)) {
+		return "", fmt.Errorf("path traversal detected")
+	}
+	if info, err := os.Stat(realPath); err != nil {
+		return "", err
+	} else if !info.Mode().IsRegular() {
+		return "", fmt.Errorf("not a regular file")
+	}
+
+	return realPath, nil
+}
+
+// readMediaFile reads a file from the bridge's media directory. On failure it
+// returns a non-empty error message suitable for the API response.
+func readMediaFile(mediaPath string) ([]byte, string) {
+	validatedPath, err := validateMediaPath(mediaPath)
+	if err != nil {
+		return nil, fmt.Sprintf("Invalid media path: %v", err)
+	}
+	data, err := os.ReadFile(validatedPath)
+	if err != nil {
+		return nil, fmt.Sprintf("Error reading media file: %v", err)
+	}
+	if len(data) == 0 {
+		return nil, "Media file is empty"
+	}
+	return data, ""
 }
 
 // safeFilename strips any directory components from a sender-supplied
@@ -636,7 +673,16 @@ type SendMessageRequest struct {
 	Recipient string `json:"recipient"`
 	Message   string `json:"message"`
 	MediaPath string `json:"media_path,omitempty"`
+	// MediaData carries the file itself (base64 in JSON) so callers don't need
+	// access to the bridge's filesystem. MediaFilename is required with it and
+	// only its extension/base name are used (media type, document title).
+	MediaData     []byte `json:"media_data,omitempty"`
+	MediaFilename string `json:"media_filename,omitempty"`
 }
+
+// maxSendBodyBytes caps the /api/send request body, which can carry
+// base64-encoded media (~24 MiB of raw file).
+const maxSendBodyBytes = 32 << 20
 
 var clientVersionRegex = regexp.MustCompile(`"client_revision":(\d+),`)
 
@@ -714,7 +760,9 @@ func recipientAllowed(jid types.JID) bool {
 	return sendAllowlist[jid.String()] || (jid.Server == types.DefaultUserServer && sendAllowlist[jid.User])
 }
 
-func sendWhatsAppMessage(client *whatsmeow.Client, recipient string, message string, mediaPath string) (bool, string) {
+// sendWhatsAppMessage sends a text message, or a media message when mediaData
+// is non-empty. mediaName is used only for its extension and base name.
+func sendWhatsAppMessage(client *whatsmeow.Client, recipient string, message string, mediaName string, mediaData []byte) (bool, string) {
 	if !client.IsConnected() {
 		return false, "Not connected to WhatsApp"
 	}
@@ -743,17 +791,8 @@ func sendWhatsAppMessage(client *whatsmeow.Client, recipient string, message str
 
 	msg := &waE2E.Message{}
 
-	if mediaPath != "" {
-		validatedPath, err := validateMediaPath(mediaPath)
-		if err != nil {
-			return false, fmt.Sprintf("Invalid media path: %v", err)
-		}
-		mediaData, err := os.ReadFile(validatedPath)
-		if err != nil {
-			return false, fmt.Sprintf("Error reading media file: %v", err)
-		}
-
-		fileExt := strings.ToLower(mediaPath[strings.LastIndex(mediaPath, ".")+1:])
+	if len(mediaData) > 0 {
+		fileExt := strings.ToLower(strings.TrimPrefix(filepath.Ext(mediaName), "."))
 		var mediaType whatsmeow.MediaType
 		var mimeType string
 
@@ -850,7 +889,7 @@ func sendWhatsAppMessage(client *whatsmeow.Client, recipient string, message str
 			}
 		case whatsmeow.MediaDocument:
 			msg.DocumentMessage = &waE2E.DocumentMessage{
-				Title:         proto.String(mediaPath[strings.LastIndex(mediaPath, "/")+1:]),
+				Title:         proto.String(filepath.Base(mediaName)),
 				Caption:       proto.String(message),
 				Mimetype:      proto.String(mimeType),
 				URL:           &resp.URL,
@@ -1250,8 +1289,14 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, cfg *
 			return
 		}
 
+		r.Body = http.MaxBytesReader(w, r.Body, maxSendBodyBytes)
 		var req SendMessageRequest
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			var tooLarge *http.MaxBytesError
+			if errors.As(err, &tooLarge) {
+				http.Error(w, "Request body too large", http.StatusRequestEntityTooLarge)
+				return
+			}
 			http.Error(w, "Invalid request format", http.StatusBadRequest)
 			return
 		}
@@ -1261,15 +1306,36 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, cfg *
 			return
 		}
 
-		if req.Message == "" && req.MediaPath == "" {
-			http.Error(w, "Message or media path is required", http.StatusBadRequest)
+		if req.Message == "" && req.MediaPath == "" && len(req.MediaData) == 0 {
+			http.Error(w, "Message, media path or media data is required", http.StatusBadRequest)
 			return
 		}
 
-		slog.Info("received request to send message", "recipient", req.Recipient, "has_media", req.MediaPath != "")
-		slog.Debug("send request body", "message", req.Message, "media_path", req.MediaPath)
+		if req.MediaPath != "" && len(req.MediaData) > 0 {
+			http.Error(w, "Use either media_path or media_data, not both", http.StatusBadRequest)
+			return
+		}
 
-		success, message := sendWhatsAppMessage(client, req.Recipient, req.Message, req.MediaPath)
+		if len(req.MediaData) > 0 && req.MediaFilename == "" {
+			http.Error(w, "media_filename is required with media_data", http.StatusBadRequest)
+			return
+		}
+
+		slog.Info("received request to send message", "recipient", req.Recipient,
+			"has_media", req.MediaPath != "" || len(req.MediaData) > 0)
+		slog.Debug("send request body", "message", req.Message, "media_path", req.MediaPath,
+			"media_filename", req.MediaFilename, "media_bytes", len(req.MediaData))
+
+		mediaName, mediaData := req.MediaFilename, req.MediaData
+		var success bool
+		var message string
+		if req.MediaPath != "" {
+			mediaName = req.MediaPath
+			mediaData, message = readMediaFile(req.MediaPath)
+		}
+		if message == "" {
+			success, message = sendWhatsAppMessage(client, req.Recipient, req.Message, mediaName, mediaData)
+		}
 		slog.Info("message sent", "success", success, "message", message)
 		w.Header().Set("Content-Type", "application/json")
 

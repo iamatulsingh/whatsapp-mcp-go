@@ -12,7 +12,6 @@ import (
 	"net"
 	"net/http"
 	"net/url"
-	"path/filepath"
 	"strconv"
 	"strings"
 
@@ -218,12 +217,12 @@ type sendMessageInput struct {
 
 type sendFileInput struct {
 	Recipient string `json:"recipient"`
-	MediaPath string `json:"media_path" jsonschema:"description:Absolute path to the file"`
+	MediaPath string `json:"media_path" jsonschema:"description:Path to the file inside MEDIA_UPLOAD_DIR on the machine running this MCP server (absolute or relative to that directory)"`
 }
 
 type sendAudioMessageInput struct {
 	Recipient string `json:"recipient"`
-	MediaPath string `json:"media_path" jsonschema:"description:Absolute path to audio file"`
+	MediaPath string `json:"media_path" jsonschema:"description:Path to the audio file inside MEDIA_UPLOAD_DIR on the machine running this MCP server (absolute or relative to that directory)"`
 }
 
 type downloadMediaInput struct {
@@ -594,15 +593,8 @@ func sendFileHandler(ctx context.Context,
 		}, nil, nil
 	}
 
-	absPath, err := filepath.Abs(in.MediaPath)
-	if err != nil {
-		return &mcp.CallToolResult{
-			IsError: true,
-			Content: []mcp.Content{&mcp.TextContent{Text: fmt.Sprintf("invalid path: %v", err)}},
-		}, nil, nil
-	}
-
-	success, msg := SendFile(in.Recipient, absPath)
+	// SendFile resolves and confines the path to MEDIA_UPLOAD_DIR.
+	success, msg := SendFile(in.Recipient, in.MediaPath)
 
 	resultData := map[string]any{"success": success, "message": msg}
 

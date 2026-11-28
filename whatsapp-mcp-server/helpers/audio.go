@@ -80,11 +80,8 @@ func ConvertToOpusOggTempWithParams(inputFile string, bitrate string, sampleRate
 	// Convert the audio
 	result, err := ConvertToOpusOgg(inputFile, tempPath, bitrate, sampleRate)
 	if err != nil {
-		// Clean up on failure
-		err := os.Remove(tempPath)
-		if err != nil {
-			return "", err
-		}
+		// Clean up on failure; report the conversion error, not the cleanup result
+		_ = os.Remove(tempPath)
 		return "", err
 	}
 

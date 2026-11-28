@@ -1,5 +1,6 @@
 # Build the manager binary
-FROM golang:1.26 AS builder
+# Build on the native platform and cross-compile via TARGETOS/TARGETARCH (no QEMU needed)
+FROM --platform=$BUILDPLATFORM golang:1.26 AS builder
 
 ARG TARGETARCH
 ARG TARGETOS
